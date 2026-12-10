@@ -1,10 +1,42 @@
 import { globals } from '../configs/globals.js';
+import { recordTitleDecision } from './pipeline-trace.js';
+import { sourceLogContext } from './http-util.js';
 import { log } from './log-util.js'
 import { simplized } from './zh-util.js';
+import { normalizePlatformGroup } from './platform-util.js';
 
 // =====================
 // 通用工具方法
 // =====================
+
+const SOURCE_SUFFIX_PATTERN = /(?<![A-Za-z])from\s+(?:360|vod|tmdb|douban|tencent|youku|iqiyi|imgo|bilibili1?|migu|renren|hanjutv|sohu|leshi|xigua|maiduidui|aiyifan|hongguo|dandan|bahamut|animeko|lanerc|5dm|custom|local)\s*$/i;
+const SPECIAL_SEASON_SUFFIX_PATTERN = /(?:特别篇|特別篇|番外篇?|(?<![A-Za-z])(?:OVA|OAD|SP|Specials?))\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
+const SPECIAL_SEASON_LABEL_PATTERN = /^(?:(?:OVA|OAD|SP|Specials?)(?:动画|篇)?|特别篇|特別篇|番外篇?)\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
+
+function hasSpecialSeasonLabel(text) {
+  for (const match of String(text || '').matchAll(/【([^】]+)】/g)) {
+    if (SPECIAL_SEASON_LABEL_PATTERN.test(match[1].trim())) return true;
+  }
+  return false;
+}
+
+function stripSeasonMarkerDecorations(text) {
+  let value = String(text || '').trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const next = value
+      .replace(/【[^】]*】\s*from\s+\S+\s*$/i, '')
+      .replace(SOURCE_SUFFIX_PATTERN, '')
+      .replace(/\s*【[^】]*】\s*$/g, '')
+      .replace(/\s*[（(]\s*(?:(?:19|20)\d{2}|N\/A)\s*[)）]\s*$/i, '');
+    if (next !== value) {
+      value = next.trim();
+      changed = true;
+    }
+  }
+  return value;
+}
 
 // 打印数据前200个字符
 export function printFirst200Chars(data) {
@@ -29,6 +61,10 @@ export const extractEpisodeTitle = (title) => {
   const match = title.match(/【(.*?)】/);  // 匹配【】中的内容
   return match ? match[1] : null;  // 返回方括号中的内容，若没有匹配到，则返回null
 };
+
+export function stripEpisodePlatform(title) {
+  return title.replace(/^【[^】]+】\s*/, '').trim();
+}
 
 // 正则表达式：提取anime标题中的内容
 export const extractAnimeTitle = (str) => str.split('(')[0].trim();
@@ -117,7 +153,7 @@ export function parseFileName(fileName) {
   const afterAt = fileName.substring(atIndex + 1).trim();
 
   // 检查@符号后面是否有季集信息（如 S01E01）
-  const seasonEpisodeMatch = afterAt.match(/^(\w+)\s+(S\d+E\d+)$/);
+  const seasonEpisodeMatch = afterAt.match(/^([\w&＆]+)\s+(S\d+E\d+)$/);
   if (seasonEpisodeMatch) {
     // 格式：动漫名称@平台 S01E01
     const platform = seasonEpisodeMatch[1];
@@ -149,47 +185,13 @@ export function parseFileName(fileName) {
 
 // 将用户输入的平台名称映射为标准平台名称
 function normalizePlatformName(inputPlatform) {
-  if (!inputPlatform || typeof inputPlatform !== 'string') {
-    return '';
-  }
-
-  const input = inputPlatform.trim();
-
-  // 直接返回输入的平台名称（如果有效）
-  if (globals.allowedPlatforms.includes(input)) {
-    return input;
-  }
-
-  // 如果输入的平台名称无效，返回空字符串
-  return '';
+  return normalizePlatformGroup(inputPlatform, globals.allowedPlatforms);
 }
 
 // 根据指定平台创建动态平台顺序
-export function createDynamicPlatformOrder(preferredPlatform) {
-  if (!preferredPlatform) {
-    return [...globals.platformOrderArr]; // 返回默认顺序的副本
-  }
-
-  // 验证平台是否有效
-  if (!globals.allowedPlatforms.includes(preferredPlatform)) {
-    log("warn", `[system] [common] Invalid platform: ${preferredPlatform}, using default order`);
-    return [...globals.platformOrderArr];
-  }
-
-  // 创建新的平台顺序，将指定平台放在最前面
-  const dynamicOrder = [preferredPlatform];
-
-  // 添加其他平台（排除已指定的平台）
-  for (const platform of globals.platformOrderArr) {
-    if (platform !== preferredPlatform && platform !== null) {
-      dynamicOrder.push(platform);
-    }
-  }
-
-  // 最后添加 null（用于回退逻辑）
-  dynamicOrder.push(null);
-
-  return dynamicOrder;
+export function createDynamicPlatformOrder(...preferredPlatforms) {
+  const preferred = preferredPlatforms.map(normalizePlatformName).filter(Boolean);
+  return [...new Set([...preferred, ...globals.platformOrderArr])];
 }
 
 /**
@@ -228,9 +230,10 @@ export function normalizeTitleForMatch(str) {
  * 严格标题匹配函数
  * @param {string} title - 动漫标题
  * @param {string} query - 搜索关键词
+ * @param {number|null} parsedSeason - 请求中解析出的季度
  * @returns {boolean} 是否匹配
  */
-export function strictTitleMatch(title, query) {
+export function strictTitleMatch(title, query, parsedSeason = null) {
   if (!title || !query) return false;
 
   // 剧名杂音清理：移除画质/配音/版本等杂音词，避免阻塞匹配
@@ -240,15 +243,30 @@ export function strictTitleMatch(title, query) {
 
   const t = normalizeTitleForMatch(cleanTitle);
   const q = normalizeTitleForMatch(cleanQuery);
+  const candidateSeason = getExplicitSeasonNumber(cleanTitle);
+  // Season 00 只能匹配明确的特别篇标识；普通同名标题按第一季处理。
+  if (parsedSeason !== null && Number(parsedSeason) === 0 && candidateSeason !== 0) return false;
+
+  // 请求季号与标题明确写出的季号必须一致，即使是完整标题也不能绕过
+  if (parsedSeason !== null && candidateSeason !== null && Number(candidateSeason) !== Number(parsedSeason)) return false;
 
   // 完全匹配
   if (t === q) return true;
 
+  if (candidateSeason === 0) {
+    const specialBase = stripSeasonMarkerDecorations(cleanTitle)
+      .replace(SPECIAL_SEASON_SUFFIX_PATTERN, '')
+      .trim();
+    const queryBase = extractSeasonNumberFromAnimeTitle(cleanQuery).baseTitle || cleanQuery;
+    if (normalizeTitleForMatch(specialBase) === normalizeTitleForMatch(queryBase)) return true;
+  }
+
   // 标题以搜索词开头，且后面为季号或有效关键词时，允许严格匹配通过
   if (t.startsWith(q) && t.length > q.length) {
     const suffix = t.substring(q.length);
-    const seasonPattern = /^(?:[\dⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|[sS]\d+|Season\s*\d+|Part\s*\d+|第\d+|[第]?\s*[零一二三四五六七八九十]+\s*[季期部]|年番|合集|部(?!分)|部分|篇|剧场|完结|最终)/;
+    const seasonPattern = /^(?:[\dⅡⅢⅣⅤⅥⅦⅧⅨⅩⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹ]|s\d+|Season\s*\d+|Part\s*\d+|第\d+|[第]?\s*[零一二三四五六七八九十]+\s*[季期部]|年番|合集|部(?!分)|部分|篇|剧场|完结|最终)/i;
     if (seasonPattern.test(suffix)) return true;
+    if (/^(?:特别篇|特別篇|番外篇?|OVA|OAD|SP|Specials?)$/i.test(suffix)) return true;
   }
 
   return false;
@@ -269,7 +287,20 @@ export function getExplicitSeasonNumber(text) {
       return convertChineseNumber(numStr); 
     }
   }
+
+  // Emby/Jellyfin 将特别篇保存为 Season 00；源站标题未必写 S00，
+  // 因此把常见特别篇后缀统一归入第 0 季。
+  if (hasSpecialSeasonLabel(text) || SPECIAL_SEASON_SUFFIX_PATTERN.test(stripSeasonMarkerDecorations(text))) {
+    return 0;
+  }
   return null;
+}
+
+export function extractSeasonZeroBaseTitle(text) {
+  const baseTitle = extractSeasonNumberFromAnimeTitle(text).baseTitle || text;
+  return normalizeTitleForMatch(
+    stripSeasonMarkerDecorations(baseTitle).replace(SPECIAL_SEASON_SUFFIX_PATTERN, '').trim()
+  );
 }
 
 /**
@@ -279,15 +310,39 @@ export function getExplicitSeasonNumber(text) {
  * @param {number|null} parsedSeason - 解析出的目标季度
  * @returns {boolean} 是否匹配
  */
-export function titleMatches(title, query, parsedSeason = null, forceNonStrict = false, threshold = 0.8) {
-  if (title == null || query == null) return false;
+// 标题判定的记录名：严格模式由 STRICT_TITLE_MATCH 决定，默认规则是代码内固定的包含匹配与相似度阈值；
+// 跳过标题判定的放行分支复用同一组名称，使同一配置项的判定聚合在一处；
+// 使用自有匹配规则的来源通过 label/mode 覆盖默认描述，严格模式下仍返回统一文案
+export function titleDecisionMeta({ forceNonStrict = false, threshold = 0.8, label = '默认标题匹配（包含 / 相似度）', mode = null } = {}) {
+  if (!forceNonStrict && globals.strictTitleMatch) {
+    return { config: 'STRICT_TITLE_MATCH', label: '严格标题匹配', mode: '严格匹配（标题相等或搜索词开头加季号）' };
+  }
+  return { config: null, label, mode: mode || `包含匹配 + 相似度（阈值 ${threshold}）` };
+}
+
+export function titleMatches(title, query, parsedSeason = null, forceNonStrict = false, threshold = 0.8, group = null) {
+  const strictMode = !forceNonStrict && globals.strictTitleMatch;
+  const decision = titleDecisionMeta({ forceNonStrict, threshold });
+  // 偏好记录、跨季预筛等场景传入 forceNonStrict，不作为过滤判定登记
+  const finish = (matched, reason) => {
+    if (!forceNonStrict) {
+      recordTitleDecision({
+        ...decision, group, source: sourceLogContext.getStore() || '', query, value: title, matched, reason,
+      });
+    }
+    return matched;
+  };
+  if (title == null || query == null) return finish(false, '标题或搜索词为空');
 
   const titleText = String(title);
   const queryText = String(query);
-  if (!titleText || !queryText) return false;
+  if (!titleText || !queryText) return finish(false, '标题或搜索词为空');
 
   // 策略1：严格模式仅允许头部或完全匹配（forceNonStrict 为 true 时跳过，用于偏好记录等场景）
-  if (!forceNonStrict && globals.strictTitleMatch) return strictTitleMatch(titleText, queryText);
+  if (strictMode) {
+    const matched = strictTitleMatch(titleText, queryText, parsedSeason);
+    return finish(matched, matched ? '严格匹配：完全相等或搜索词开头加季号' : '严格匹配：标题不以搜索词开头');
+  }
 
   // 剧名杂音清理：移除画质/配音/版本等杂音词，避免阻塞匹配
   const tagFilter = globals.titleNoiseFilter || null;
@@ -300,6 +355,9 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
 
   // 季度特征提取：提前提取季数以支撑策略2的去季包含匹配
   const querySeason = parsedSeason !== null ? parsedSeason : getExplicitSeasonNumber(queryText);
+  const seasonZeroQueryBase = querySeason === 0
+    ? normalizeTitleForMatch(extractSeasonZeroBaseTitle(queryText)).toLowerCase()
+    : '';
 
   // 查询词含季号时，将去季后的干净查询词加入候选池
   // 避免如"间谍过家家 第一季"因"第一季"三字不存在于源标题而导致包含匹配失败
@@ -326,15 +384,23 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
     if (querySeason > 1) {
       // 搜索指定续作(>1)时，仅当源标题明确包含季号时才校验季号一致性
       // 源标题无季号的不分季长剧不应被此规则拦截，交由上游源处理器决定
-      if (titleSeason !== null && titleSeason !== querySeason) return false;
+      if (titleSeason !== null && titleSeason !== querySeason) return finish(false, `季度校验：标题 S${titleSeason} 与查询 S${querySeason} 不一致`);
     } else if (querySeason === 1) {
       // 搜索第1季时，拦截明确标明为其他季度(如第2季、第3季)的结果
-      if (titleSeason !== null && titleSeason !== 1) return false;
+      if (titleSeason !== null && titleSeason !== 1) return finish(false, `季度校验：标题 S${titleSeason} 与查询 S1 不一致`);
+    } else if (querySeason === 0) {
+      // 第 0 季只接受明确标记为特别篇的结果，不能让无季号的第一季混入。
+      if (titleSeason !== 0) return finish(false, '季度校验：仅接受明确标记为特别篇的候选');
+      const titleBase = normalizeTitleForMatch(extractSeasonZeroBaseTitle(titleText)).toLowerCase();
+      if (seasonZeroQueryBase && titleBase === seasonZeroQueryBase) {
+        return finish(true, '季度校验：S00 基础剧名匹配');
+      }
+      return finish(false, '季度校验：S00 基础剧名不一致');
     }
   }
 
   // 策略2：包含匹配优先 (性能最优且准确，只要完整包含任意变种即匹配)
-  if (qList.some(kw => t.includes(kw))) return true;
+  if (qList.some(kw => t.includes(kw))) return finish(true, '包含匹配命中');
 
   // 策略3：相似度匹配 (阈值0.8)
   const simMatch = qList.some(kw => {
@@ -368,11 +434,11 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
       const yearQ = normalizeTitleForMatch(cleanYear).toLowerCase();
       // 仅当标题不含年份时才接受兜底，保留用户刻意用年份过滤的语义
       const titleHasYear = /[\(\（]\s*(?:19|20)\d{2}\s*[\)\）]|\b(?:19|20)\d{2}\b/.test(titleText);
-      if (yearQ && t.includes(yearQ) && !titleHasYear) return true;
+      if (yearQ && t.includes(yearQ) && !titleHasYear) return finish(true, '去年份兜底命中');
     }
   }
 
-  return simMatch;
+  return finish(simMatch, simMatch ? '相似度匹配命中' : '包含匹配与相似度匹配均未命中');
 }
 
 /**
@@ -437,7 +503,18 @@ export function extractSeasonNumberFromAnimeTitle(animeTitle) {
     };
   }
 
-  // 4) 尾部阿拉伯数字（如"某某 2" 或 "某某2"，但不超过2位）
+  // 4) 特别篇/番外/OVA/OAD/SP/Special：统一映射为 Emby 的第 0 季。
+  const seasonMarkerText = stripSeasonMarkerDecorations(rawTitleWithoutYear);
+  const specialMatch = seasonMarkerText.match(SPECIAL_SEASON_SUFFIX_PATTERN);
+  if (specialMatch || hasSpecialSeasonLabel(animeTitle)) {
+    return {
+      season: 0,
+      baseTitle: stripNonTitleChars(seasonMarkerText.replace(SPECIAL_SEASON_SUFFIX_PATTERN, '').trim()),
+      fullTitle: titleWithoutYear,
+    };
+  }
+
+  // 5) 尾部阿拉伯数字（如"某某 2" 或 "某某2"，但不超过2位）
   const trailingNumber = titleWithoutYear.match(/(?:^|\s|[^\d])(\d{1,2})$/);
   if (trailingNumber) {
     const season = parseInt(trailingNumber[1], 10);
@@ -476,11 +553,12 @@ export function extractSeasonNumberFromAnimeTitle(animeTitle) {
 }
 
 // 从集标题中提取集数（支持多种格式：第1集、第01集、EP01、E01等）
-export function extractEpisodeNumberFromTitle(episodeTitle) {
+export function extractEpisodeNumberFromTitle(episodeTitle, ordinalOnly = false) {
   if (!episodeTitle) return null;
+  if (ordinalOnly) episodeTitle = episodeTitle.replace(/(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)/g, ' ');
 
   // 匹配格式：第1集、第01集、第1话、第1回等
-  const chineseMatch = episodeTitle.match(/第(\d+)[集话回]/);
+  const chineseMatch = episodeTitle.match(ordinalOnly ? /第\s*(\d+)\s*[集话回期]/ : /第(\d+)[集话回]/);
   if (chineseMatch) {
     return parseInt(chineseMatch[1], 10);
   }
@@ -492,7 +570,9 @@ export function extractEpisodeNumberFromTitle(episodeTitle) {
   }
 
   // 匹配格式：01、1（纯数字，通常在标题开头或结尾）
-  const numberMatch = episodeTitle.match(/(?:^|\s)(\d+)(?:\s|$)/);
+  // 同时兼容“剧名_32”“剧名.32”“剧名-32”等站点常见命名。
+  // 负向后行断言避免把 “Show.5.1”“2024-01” 这类版本号/日期的尾段当成集号。
+  const numberMatch = episodeTitle.match(/(?:^|[\s._-])(?<!\d[._-])(\d+)(?:\s|$)/);
   if (numberMatch) {
     return parseInt(numberMatch[1], 10);
   }

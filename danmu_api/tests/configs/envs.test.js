@@ -12,6 +12,13 @@ import path from 'node:path';
 import { Envs } from '../../configs/envs.js';
 import { Globals } from '../../configs/globals.js';
 
+// 从配置目录提取声明顺序，供文档一致性用例共用
+async function readEnvOrder() {
+  const source = await fs.readFile(new URL('../../configs/envs.js', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('const envVarConfig = {'), source.indexOf('envVarConfig: envVarConfig'));
+  return [...block.matchAll(/^\s*'([A-Z_][A-Z0-9_]*)':\s*\{/gm)].map(match => match[1]);
+}
+
 test('TITLE_NOISE_FILTER 默认规则为合法正则，且文档默认值与其一致', async () => {
     const savedEnv = Envs.env;
     const savedSystemEnv = process.env.TITLE_NOISE_FILTER;
@@ -384,9 +391,8 @@ test('resolvePlatformOrder 单个/组合平台、空值与记账', () => {
     assert.deepStrictEqual(Envs.resolvePlatformOrder(), ['bilibili1&dandan', 'youku', null]);
     assert.deepStrictEqual(Envs.accessedEnvVars.get('PLATFORM_ORDER'), ['bilibili1&dandan', 'youku']);
 
-    // 仅做首尾 trim：'&' 两侧的内部空格会保留在返回项中，但校验时逐段 trim
     initEnvs({ PLATFORM_ORDER: ' custom & animeko , qiyi&nope ' });
-    assert.deepStrictEqual(Envs.resolvePlatformOrder(), ['custom & animeko', null]);
+    assert.deepStrictEqual(Envs.resolvePlatformOrder(), ['custom&animeko', null]);
 
     initEnvs({ PLATFORM_ORDER: ',,,,' });
     assert.deepStrictEqual(Envs.resolvePlatformOrder(), [null]);
@@ -396,6 +402,19 @@ test('resolvePlatformOrder 单个/组合平台、空值与记账', () => {
   } finally {
     restoreProcessEnv(saved);
   }
+});
+
+test('按剧匹配平台与 UI 选项共享平台定义，并随合并配置更新', () => {
+  const config = Globals.init({
+    TITLE_PLATFORM_MAP: '甲->tencent;乙->bilibili ＆ iqiyi;丙->qq&unknown;丁->;甲->imgo;戊->qq->qiyi',
+    MERGE_SOURCE_PAIRS: 'bilibili&iqiyi;renren&hanjutv;dandan',
+    PLATFORM_ORDER: 'custom&qq'
+  });
+  assert.deepEqual([...config.titlePlatformMap], [['甲', 'imgo'], ['乙', 'bilibili1&qiyi']]);
+  assert.deepEqual(config.envVarConfig.TITLE_PLATFORM_MAP.options, [...Envs.ALLOWED_PLATFORMS, 'bilibili1&qiyi', 'renren&hanjutv', 'custom&qq']);
+  Globals.init({ MERGE_SOURCE_PAIRS: 'tencent&animeko' });
+  assert.equal(config.titlePlatformMap.size, 0);
+  assert.deepEqual(config.envVarConfig.TITLE_PLATFORM_MAP.options, [...Envs.ALLOWED_PLATFORMS, 'qq&animeko']);
 });
 
 test('resolveMergeSourcePairs 主源校验、自我合并排除与分隔符', () => {
@@ -767,3 +786,24 @@ test('Globals.init 基于 Envs 生成配置并区分 RAW_ENV_KEYS 与非 RAW 变
 //    当前 load() 中所有 encrypt 键都是 string，故线上尚未触发；
 //    本文件因此只断言 string 掩码，不断言该错误返回值。
 // ---------------------------------------------------------------------------
+
+test('README 环境变量表与配置目录的顺序一致', async () => {
+  const envOrder = await readEnvOrder();
+  assert.ok(envOrder.length > 0, '配置目录包含声明项');
+
+  const readme = await fs.readFile(new URL('../../../README.md', import.meta.url), 'utf8');
+  const tableOrder = [...readme.matchAll(/^\| ([A-Z_][A-Z0-9_]*)\s*\|/gm)].map(match => match[1]);
+
+  assert.deepStrictEqual(tableOrder, envOrder, 'README 环境变量表的顺序与配置目录一致');
+});
+
+test('.env.example 覆盖配置目录的全部变量且顺序一致', async () => {
+  const envOrder = await readEnvOrder();
+
+  const example = await fs.readFile(new URL('../../../config/.env.example', import.meta.url), 'utf8');
+  // 示例文件还包含运行时变量（端口、协议），只比较配置目录声明的键
+  const exampleKeys = [...example.matchAll(/^(?:#\s?)?([A-Z_][A-Z0-9_]*)=/gm)]
+    .map(match => match[1])
+    .filter(key => envOrder.includes(key));
+  assert.deepStrictEqual(exampleKeys, envOrder, '.env.example 的配置顺序与配置目录一致');
+});
