@@ -378,6 +378,14 @@ EdgeOne Pages 已更名为 EdgeOne Makers，现有项目无需因品牌更名迁
 
 ## 部署到 Cloudflare
 
+本分支通过 `danmu_api/cloudflare.js` 部署，匿名只开放以下 GET 接口，供电视默认服务使用：
+
+- `/api/v2/search/anime`
+- `/api/v2/bangumi/{数字ID}`
+- `/api/v2/comment/{数字ID}`
+
+其余路径需要显式凭证，管理权限仍由上游 `ADMIN_TOKEN` 规则控制。`TOKEN`、Redis 等配置继续保存在 Cloudflare 的变量/Secret 中；合并上游时请保留 `wrangler.toml` 的本分支入口。
+
 ### 一键部署
 点击以下按钮即可将项目快速部署到 Cloudflare：
 
